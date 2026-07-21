@@ -109,6 +109,7 @@ export const LANGUAGES = [
   'twig',
   'xml',
   'properties',
+
   'cfml',
   'cfscript',
   'cfquery',
