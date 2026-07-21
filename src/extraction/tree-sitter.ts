@@ -61,6 +61,9 @@ const VUE_STORE_FACTORY_CALLEES = new Set(['defineStore', 'createStore']);
  *  `const actions = {…}` as a store collection — see looksLikeVueStoreFile). */
 const VUE_STORE_FILE_SIGNAL = /\bdefineStore\b|\bcreateStore\b|\bVuex\b|\bmutations\b|\bactions\b|\bgetters\b|\bnamespaced\b/g;
 
+/** Haskell operators whose operands are themselves functions. */
+const HASKELL_FUNCTION_COMPOSITION_OPERATORS = new Set(['.', '>=>', '<=<', '>>>', '<<<']);
+
 /**
  * Erlang calls that take their real callee as (Module, Function, Args)
  * ARGUMENTS — the spawn/apply family. Keys are the callee as the call site
@@ -393,6 +396,12 @@ export class TreeSitterExtractor {
   private source: string;
   private tree: Tree | null = null;
   private nodes: Node[] = [];
+  // Keep the long-standing line-based IDs stable for the overwhelmingly common
+  // case, while disambiguating declarations such as two same-named `let`
+  // helpers written on one physical line. Re-visiting the exact same syntax
+  // position retains the legacy ID; only a distinct-column collision gets the
+  // deterministic column-qualified fallback.
+  private nodeIdColumns = new Map<string, number>();
   private edges: Edge[] = [];
   private unresolvedReferences: UnresolvedReference[] = [];
   // Value-reference edges (default ON; set CODEGRAPH_VALUE_REFS=0 to disable; see flushValueRefs).
@@ -567,10 +576,22 @@ export class TreeSitterExtractor {
       this.source = '';
     }
 
+    let unresolvedReferences = this.unresolvedReferences;
+    if (this.language === 'haskell') {
+      const seen = new Set<string>();
+      unresolvedReferences = this.unresolvedReferences.filter((reference) => {
+        const key = `${reference.fromNodeId}\0${reference.referenceName}\0${reference.referenceKind}`
+          + `\0${reference.line}\0${reference.column}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
+
     return {
       nodes: this.nodes,
       edges: this.edges,
-      unresolvedReferences: this.unresolvedReferences,
+      unresolvedReferences,
       errors: this.errors,
       durationMs: Date.now() - startTime,
     };
@@ -1248,6 +1269,16 @@ export class TreeSitterExtractor {
     else if (this.extractor.callTypes.includes(nodeType)) {
       this.extractCall(node);
     }
+    // Custom visitors may route a handled function body back through the full
+    // visitor so nested declarations are still extracted (Haskell `where` /
+    // `let` blocks). Honour bare semantic calls on that path too; the regular
+    // function-body walker has the equivalent branch below.
+    else if (
+      this.language === 'haskell'
+      && (this.extractor.extractBareReference || this.extractor.extractBareCall)
+    ) {
+      this.extractBareSemanticReference(node);
+    }
     // `new Foo(...)` / `Foo::new(...)` / object_creation_expression —
     // produce an `instantiates` reference. Children still walked so
     // nested calls inside the constructor args (`new Foo(bar())`) get
@@ -1317,7 +1348,14 @@ export class TreeSitterExtractor {
       return null;
     }
 
-    const id = generateNodeId(this.filePath, kind, name, node.startPosition.row + 1);
+    const line = node.startPosition.row + 1;
+    const column = node.startPosition.column;
+    const legacyId = generateNodeId(this.filePath, kind, name, line);
+    const previousColumn = this.nodeIdColumns.get(legacyId);
+    const id = previousColumn === undefined || previousColumn === column
+      ? legacyId
+      : generateNodeId(this.filePath, kind, `${name}\0column:${column}`, line);
+    this.nodeIdColumns.set(legacyId, previousColumn ?? column);
 
     // Some grammars (e.g. Dart) model a function/method body as a *sibling* of
     // the signature node, so the declaration node's own range is just the
@@ -1605,6 +1643,12 @@ export class TreeSitterExtractor {
     if (body) {
       this.visitFunctionBody(body, funcNode.id);
     }
+    // Walk any extra body-shaped fields (e.g. Haskell's `binds:` for
+    // `where`-clause bindings — see LanguageExtractor.extraBodyFields).
+    for (const f of this.extractor.extraBodyFields ?? []) {
+      const extra = getChildByField(node, f);
+      if (extra) this.visitFunctionBody(extra, funcNode.id);
+    }
     this.nodeStack.pop();
   }
 
@@ -1824,6 +1868,12 @@ export class TreeSitterExtractor {
       ?? getChildByField(node, this.extractor.bodyField);
     if (body) {
       this.visitFunctionBody(body, methodNode.id);
+    }
+    // Walk any extra body-shaped fields (Haskell `where` etc. — see
+    // LanguageExtractor.extraBodyFields).
+    for (const f of this.extractor.extraBodyFields ?? []) {
+      const extra = getChildByField(node, f);
+      if (extra) this.visitFunctionBody(extra, methodNode.id);
     }
     this.nodeStack.pop();
   }
@@ -3681,11 +3731,252 @@ export class TreeSitterExtractor {
     return this.erlangAtomMacros.get(macroName) ?? null;
   }
 
+  /** Emit language-specific references represented by otherwise bare syntax. */
+  private extractBareSemanticReference(node: SyntaxNode): void {
+    if (!this.extractor || this.nodeStack.length === 0) return;
+    const callerId = this.nodeStack[this.nodeStack.length - 1];
+    if (!callerId) return;
+
+    const bareReference = this.extractor.extractBareReference?.(node, this.source, this.nodes);
+    if (bareReference) {
+      for (const reference of Array.isArray(bareReference) ? bareReference : [bareReference]) {
+        const positionNode = reference.node ?? node;
+        this.unresolvedReferences.push({
+          fromNodeId: callerId,
+          referenceName: reference.name,
+          referenceKind: reference.referenceKind,
+          line: positionNode.startPosition.row + 1,
+          column: positionNode.startPosition.column,
+        });
+      }
+      return;
+    }
+
+    const calleeName = this.extractor.extractBareCall?.(node, this.source, this.nodes);
+    if (!calleeName) return;
+    this.unresolvedReferences.push({
+      fromNodeId: callerId,
+      referenceName: calleeName,
+      referenceKind: 'calls',
+      line: node.startPosition.row + 1,
+      column: node.startPosition.column,
+    });
+  }
+
   private extractCall(node: SyntaxNode): void {
     if (this.nodeStack.length === 0) return;
 
     const callerId = this.nodeStack[this.nodeStack.length - 1];
     if (!callerId) return;
+
+    // Haskell function application is left-associative (`f a b` nests two
+    // `apply` nodes) and the grammar uses the same `variable` shape for a
+    // statically named function and a higher-order parameter. Emit one call for
+    // the OUTERMOST application, unwrap it to the leftmost callee, and suppress
+    // names bound by the enclosing equation/lambda patterns. This avoids the
+    // classic false edge where `runEventExpr (... f) = f err` links to an
+    // unrelated top-level function named `f`.
+    if (this.language === 'haskell') {
+      const sameSyntaxNode = (a: SyntaxNode | null, b: SyntaxNode): boolean =>
+        !!a && a.startIndex === b.startIndex && a.endIndex === b.endIndex;
+      const normalizeQualified = (text: string): string => {
+        let compact = text.replace(/\s+/g, '').replace(/^`|`$/g, '');
+        if (compact.startsWith('(') && compact.endsWith(')')) {
+          const inner = compact.slice(1, -1);
+          if (/^(?:[A-Z][A-Za-z0-9_']*\.)+/.test(inner)) compact = inner;
+        }
+        const qualified = compact.match(/^((?:[A-Z][A-Za-z0-9_']*\.)+)(.+)$/);
+        return qualified
+          ? `${qualified[1]!.slice(0, -1)}::${qualified[2]}`
+          : compact;
+      };
+      const patternBinds = (name: string): boolean => {
+        if (name.includes('::')) return false;
+        if (this.extractor?.isLexicallyBound) {
+          return this.extractor.isLexicallyBound(name, node, this.source, this.nodes);
+        }
+        let ancestor: SyntaxNode | null = node.parent;
+        while (ancestor) {
+          if (ancestor.type === 'function' || ancestor.type === 'lambda') {
+            const patterns = getChildByField(ancestor, 'patterns');
+            if (patterns) {
+              const stack: SyntaxNode[] = [patterns];
+              while (stack.length > 0) {
+                const current = stack.pop()!;
+                if (current.type === 'variable' && getNodeText(current, this.source) === name) {
+                  return true;
+                }
+                for (let i = 0; i < current.namedChildCount; i++) {
+                  const child = current.namedChild(i);
+                  if (child) stack.push(child);
+                }
+              }
+            }
+          }
+          if (ancestor.type === 'function') break;
+          ancestor = ancestor.parent;
+        }
+        return false;
+      };
+      const simpleReference = (candidate: SyntaxNode | null): { name: string; node: SyntaxNode } | null => {
+        let current = candidate;
+        while (current?.type === 'parens' && current.namedChildCount === 1) {
+          current = current.namedChild(0);
+        }
+        if (!current || !['variable', 'constructor', 'qualified', 'prefix_id'].includes(current.type)) {
+          return null;
+        }
+        let name = getNodeText(current, this.source).trim();
+        if (current.type === 'qualified' || name.includes('.') || name.startsWith('`')) {
+          name = normalizeQualified(name);
+        }
+        if (!name || patternBinds(name)) return null;
+        return { name, node: current };
+      };
+      const emitFunctionRef = (candidate: SyntaxNode | null): void => {
+        const reference = simpleReference(candidate);
+        if (!reference) return;
+        const separator = reference.name.lastIndexOf('::');
+        const leaf = reference.name
+          .slice(separator < 0 ? 0 : separator + 2)
+          .replace(/^\(|\)$/g, '');
+        // Constructor arguments are values unless a known combinator below
+        // explicitly executes them. The Haskell bare-reference walker records
+        // the value dependency, so a speculative function_ref here would be a
+        // duplicate (and can resolve to the wrong semantic kind).
+        if (/^[A-Z]/.test(leaf) || leaf.startsWith(':')) return;
+        this.unresolvedReferences.push({
+          fromNodeId: callerId,
+          referenceName: reference.name,
+          referenceKind: 'function_ref',
+          line: reference.node.startPosition.row + 1,
+          column: reference.node.startPosition.column,
+        });
+      };
+      const emitCall = (candidate: SyntaxNode | null): boolean => {
+        const reference = simpleReference(candidate);
+        if (!reference) return false;
+        this.unresolvedReferences.push({
+          fromNodeId: callerId,
+          referenceName: reference.name,
+          referenceKind: 'calls',
+          line: reference.node.startPosition.row + 1,
+          column: reference.node.startPosition.column,
+        });
+        return true;
+      };
+
+      // Haskell reuses `apply`/`infix` syntax nodes for constructor patterns.
+      // They are dependencies on the constructor, but never runtime calls.
+      if (this.extractor?.isPatternPosition?.(node)) {
+        let candidate: SyntaxNode | null = null;
+        if (node.type === 'apply') {
+          if (
+            node.parent?.type === 'apply'
+            && sameSyntaxNode(getChildByField(node.parent, 'function'), node)
+          ) return;
+          candidate = getChildByField(node, 'function') ?? node.namedChild(0);
+          while (candidate?.type === 'apply') {
+            candidate = getChildByField(candidate, 'function') ?? candidate.namedChild(0);
+          }
+        } else if (node.type === 'infix') {
+          candidate = getChildByField(node, 'operator');
+        }
+        const reference = candidate ? simpleReference(candidate) : null;
+        if (reference) {
+          this.unresolvedReferences.push({
+            fromNodeId: callerId,
+            referenceName: reference.name,
+            referenceKind: 'references',
+            line: reference.node.startPosition.row + 1,
+            column: reference.node.startPosition.column,
+          });
+        }
+        return;
+      }
+
+      if (node.type === 'apply') {
+        // A named expression passed as an application argument is a function
+        // value candidate (`mapM_ handler xs`). The function-ref resolver is
+        // intentionally strict (callables only; import/same-file/unique), so
+        // ordinary value arguments do not turn into fuzzy call edges.
+        const argument = getChildByField(node, 'argument');
+        let appliedArgumentCount = 0;
+        let prefixCallee = getChildByField(node, 'function');
+        while (prefixCallee?.type === 'apply') {
+          appliedArgumentCount++;
+          prefixCallee = getChildByField(prefixCallee, 'function');
+        }
+        const prefixReference = simpleReference(prefixCallee);
+        const prefixSeparator = prefixReference?.name.lastIndexOf('::') ?? -1;
+        const prefixBaseRaw = prefixReference
+          ? prefixReference.name.slice(prefixSeparator < 0 ? 0 : prefixSeparator + 2)
+          : '';
+        const prefixBase = prefixBaseRaw.replace(/^\((.*)\)$/, '$1');
+        const actionArgument = ['>>', '*>', '<*', '<*>', '<**>', '<|>'].includes(prefixBase)
+          || (['<$>', '<$', '=<<'].includes(prefixBase) && appliedArgumentCount === 1)
+          || (['<&>', '$>', '>>='].includes(prefixBase) && appliedArgumentCount === 0);
+        if (!actionArgument) emitFunctionRef(argument);
+        // Known Haskell HOF arguments are emitted by the language-specific
+        // bare-call hook during the child walk. Keeping that semantic decision
+        // in one place avoids duplicate calls for `map Just xs` and friends.
+
+        if (
+          node.parent?.type === 'apply' &&
+          sameSyntaxNode(getChildByField(node.parent, 'function'), node)
+        ) {
+          return;
+        }
+        let callee = getChildByField(node, 'function') ?? node.namedChild(0);
+        while (callee?.type === 'apply') {
+          callee = getChildByField(callee, 'function') ?? callee.namedChild(0);
+        }
+        while (callee?.type === 'parens' && callee.namedChildCount === 1) {
+          callee = callee.namedChild(0);
+        }
+        if (!callee || !['variable', 'constructor', 'qualified', 'prefix_id'].includes(callee.type)) {
+          return;
+        }
+        emitCall(callee);
+        return;
+      }
+
+      if (node.type === 'infix') {
+        const operator = getChildByField(node, 'operator');
+        if (!operator) return;
+        const operatorName = normalizeQualified(getNodeText(operator, this.source).trim());
+        if (!operatorName || patternBinds(operatorName)) return;
+
+        // `$`/`$!` and `&` are application syntax in practice. The function is
+        // an operand rather than an `apply` node, so surface the semantic callee
+        // (`handler $ value`, `value & handler`) and omit the Prelude operator.
+        if (operatorName === '$' || operatorName === '$!') {
+          emitCall(getChildByField(node, 'left_operand'));
+          return;
+        }
+        if (operatorName === '&') {
+          emitCall(getChildByField(node, 'right_operand'));
+          return;
+        }
+
+        if (HASKELL_FUNCTION_COMPOSITION_OPERATORS.has(operatorName)) {
+          emitFunctionRef(getChildByField(node, 'left_operand'));
+          emitFunctionRef(getChildByField(node, 'right_operand'));
+        } else if (operatorName === '<$>' || operatorName === '=<<') {
+          emitFunctionRef(getChildByField(node, 'left_operand'));
+        } else if (operatorName === '<&>' || operatorName === '>>=') {
+          emitFunctionRef(getChildByField(node, 'right_operand'));
+        }
+        this.unresolvedReferences.push({
+          fromNodeId: callerId,
+          referenceName: operatorName,
+          referenceKind: 'calls',
+          line: operator.startPosition.row + 1,
+          column: operator.startPosition.column,
+        });
+        return;
+      }
+    }
 
     // VB.NET: `foo(args)` is syntactically ambiguous between a call and an
     // index read, so the grammar parses non-empty parens as
@@ -5156,20 +5447,8 @@ export class TreeSitterExtractor {
           this.extractAnonymousClass(node, anonBody);
           return;
         }
-      } else if (this.extractor!.extractBareCall) {
-        const calleeName = this.extractor!.extractBareCall(node, this.source);
-        if (calleeName && this.nodeStack.length > 0) {
-          const callerId = this.nodeStack[this.nodeStack.length - 1];
-          if (callerId) {
-            this.unresolvedReferences.push({
-              fromNodeId: callerId,
-              referenceName: calleeName,
-              referenceKind: 'calls',
-              line: node.startPosition.row + 1,
-              column: node.startPosition.column,
-            });
-          }
-        }
+      } else if (this.extractor!.extractBareReference || this.extractor!.extractBareCall) {
+        this.extractBareSemanticReference(node);
       }
 
       // C++ stack / direct-initialization construction — `Calculator calc(0)`
@@ -5404,6 +5683,36 @@ export class TreeSitterExtractor {
               referenceKind: 'extends',
               line: target.startPosition.row + 1,
               column: target.startPosition.column,
+            });
+          }
+        }
+      }
+
+      // Haskell type-class superclass constraints: `class (Eq a, Show a) => Ord a where ...`
+      // The `class` node has a `context:` child of type `context`, whose own `context:`
+      // field is either a single `apply` (one constraint) or a `tuple` of `apply` nodes.
+      // Each apply's `constructor:` field is the superclass name. Emit an `extends`
+      // reference per superclass.
+      if (child.type === 'context') {
+        const inner = getChildByField(child, 'context');
+        const applies: SyntaxNode[] = [];
+        if (inner?.type === 'apply') {
+          applies.push(inner);
+        } else if (inner?.type === 'tuple') {
+          for (let j = 0; j < inner.namedChildCount; j++) {
+            const a = inner.namedChild(j);
+            if (a?.type === 'apply') applies.push(a);
+          }
+        }
+        for (const a of applies) {
+          const ctor = getChildByField(a, 'constructor');
+          if (ctor) {
+            this.unresolvedReferences.push({
+              fromNodeId: classId,
+              referenceName: getNodeText(ctor, this.source),
+              referenceKind: 'extends',
+              line: ctor.startPosition.row + 1,
+              column: ctor.startPosition.column,
             });
           }
         }

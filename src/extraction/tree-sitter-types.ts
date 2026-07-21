@@ -10,6 +10,7 @@ import { Node as SyntaxNode } from 'web-tree-sitter';
 import {
   Node,
   NodeKind,
+  ReferenceKind,
   UnresolvedReference,
 } from '../types';
 
@@ -173,6 +174,15 @@ export interface LanguageExtractor {
 
   /** Additional node types to treat as class declarations (e.g. Dart: 'mixin_declaration') */
   extraClassNodeTypes?: string[];
+  /**
+   * Additional field names to walk for call/structural extraction after the
+   * primary `bodyField`. Used by Haskell where a function's `where`-clause
+   * bindings live in a sibling `binds:` field (not inside the `match:` body),
+   * so calls inside `where` would otherwise be silently dropped. Each named
+   * field is fed through `visitFunctionBody` with the same enclosing-function
+   * scope as the primary body.
+   */
+  extraBodyFields?: string[];
   /** Whether methods can be top-level without enclosing class (Go: true) */
   methodsAreTopLevel?: boolean;
   /**
@@ -281,7 +291,33 @@ export interface LanguageExtractor {
    * tree-sitter parses it as a plain `identifier` node instead of `call`/`method_call`.
    * Returns the callee name if this node is a bare call, or undefined if not.
    */
-  extractBareCall?: (node: SyntaxNode, source: string) => string | undefined;
+  extractBareCall?: (node: SyntaxNode, source: string, stateOwner?: object) => string | undefined;
+
+  /**
+   * Extract a statically named reference that is not represented by one of the
+   * language's normal call nodes. Haskell uses this for nullary constructors in
+   * patterns (`Nothing`) and operator sections (`(+ 1)`).
+   */
+  extractBareReference?: (
+    node: SyntaxNode,
+    source: string,
+    stateOwner?: object,
+  ) => { name: string; referenceKind: ReferenceKind; node?: SyntaxNode }
+    | Array<{ name: string; referenceKind: ReferenceKind; node?: SyntaxNode }>
+    | undefined;
+
+  /**
+   * Return true when a name at this syntax node is introduced by an enclosing
+   * lexical pattern rather than referring to a global/imported callable.
+   * Haskell uses this for function/lambda, case, let, and monadic `do` binds.
+   */
+  isLexicallyBound?: (name: string, node: SyntaxNode, source: string, stateOwner?: object) => boolean;
+
+  /** Return true when an application-shaped AST node is a pattern, not an expression call. */
+  isPatternPosition?: (node: SyntaxNode) => boolean;
+
+  /** Function-first combinators whose first argument is semantically called. */
+  higherOrderFunctionNames?: ReadonlySet<string>;
 
   /**
    * Node types representing a file-level package/namespace declaration
